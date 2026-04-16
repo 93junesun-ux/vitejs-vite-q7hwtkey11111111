@@ -37,6 +37,7 @@ const getFlagEmoji = (currency) => {
 };
 
 const getLocalISOString = (date) => {
+  if (!(date instanceof Date) || isNaN(date.getTime())) return new Date().toISOString().slice(0, 16);
   const tzoffset = date.getTimezoneOffset() * 60000;
   return new Date(date.getTime() - tzoffset).toISOString().slice(0, 16);
 };
@@ -163,7 +164,7 @@ export default function App() {
   };
 
   const deleteSession = (id) => {
-    if(window.confirm('진짜 삭제함?')) {
+    if(window.confirm('진짜 삭제함? 복구 안 됨.')) {
       setSessions(sessions.filter(s => s.id !== id));
     }
   };
@@ -182,14 +183,38 @@ export default function App() {
     return session.date;
   };
 
+  // --- PA6 전용 CSV 파서 (큰따옴표 무시 처리) ---
   const parseCSV = (text) => {
     const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
     if (lines.length < 2) return [];
-    const headers = lines[0].split(',').map(h => h.trim().toLowerCase());
+
+    const parseLine = (line) => {
+      let values = [];
+      let inQuotes = false;
+      let currentValue = "";
+      for (let i = 0; i < line.length; i++) {
+        const char = line[i];
+        if (char === '"') {
+          inQuotes = !inQuotes;
+        } else if (char === ',' && !inQuotes) {
+          values.push(currentValue.trim());
+          currentValue = "";
+        } else {
+          currentValue += char;
+        }
+      }
+      values.push(currentValue.trim());
+      return values.map(v => v.replace(/^"|"$/g, ''));
+    };
+
+    const headers = parseLine(lines[0]).map(h => h.toLowerCase());
+    
     return lines.slice(1).map(line => {
-      const values = line.split(',').map(v => v.trim());
+      const values = parseLine(line);
       const obj = {};
-      headers.forEach((header, i) => { obj[header] = values[i]; });
+      headers.forEach((header, i) => { 
+        obj[header] = values[i] || ''; 
+      });
       return obj;
     });
   };
@@ -197,39 +222,73 @@ export default function App() {
   const handleImport = (e) => {
     const file = e.target.files[0];
     if (!file) return;
+    const fileName = file.name.toLowerCase();
+
     const reader = new FileReader();
     reader.onload = (event) => {
       const content = event.target.result;
       let importedData = [];
+
       try {
-        if (file.name.endsWith('.json')) {
+        if (fileName.endsWith('.json')) {
           const raw = JSON.parse(content);
           importedData = Array.isArray(raw) ? raw : (raw.sessions || []);
-        } else if (file.name.endsWith('.csv')) {
+        } else if (fileName.endsWith('.csv')) {
           importedData = parseCSV(content);
         }
+
         const normalized = importedData.map(s => {
-          const buyIn = Number(s.buyIn || s.buy_in || s.buyin || s['buy-in'] || 0);
-          const cashOut = Number(s.cashOut || s.cash_out || s.cashout || s['cash-out'] || 0);
-          const start = s.startTime || s.start_time || s.date || s.start || getLocalISOString(new Date());
-          const end = s.endTime || s.end_time || s.end || getLocalISOString(new Date(new Date(start).getTime() + 4 * 3600 * 1000));
-          const duration = Number(s.duration || s.hours || ((new Date(end) - new Date(start)) / 3600000).toFixed(1));
+          // PA6 숫자에 섞여있는 공백/기호 제거
+          const buyInStr = String(s.buyin || s.buy_in || s['buy-in'] || s.buyIn || 0).replace(/[^0-9.-]/g, '');
+          const cashOutStr = String(s['cashed out'] || s.cash_out || s['cash-out'] || s.cashout || s.cashOut || 0).replace(/[^0-9.-]/g, '');
+          const buyIn = Number(buyInStr) || 0;
+          const cashOut = Number(cashOutStr) || 0;
+
+          const rawStart = s['start date'] || s.start_time || s.start || s.startTime || s.date;
+          const rawEnd = s['end date'] || s.end_time || s.end || s.endTime;
+
+          const startDateObj = rawStart ? new Date(rawStart) : new Date();
+          const endDateObj = rawEnd ? new Date(rawEnd) : new Date(startDateObj.getTime() + 4 * 3600 * 1000);
+
+          const start = getLocalISOString(startDateObj);
+          const end = getLocalISOString(endDateObj);
+
+          let duration = Number(s.duration || s.hours);
+          if (!duration) {
+            duration = Number(((endDateObj - startDateObj) / 3600000).toFixed(1));
+          }
+
+          let gType = '캐시';
+          const typeStr = String(s.type || s.game_type || s.gameType || s.game || '').toLowerCase();
+          if (typeStr.includes('tourn') || typeStr.includes('mtt')) gType = '토너먼트';
+
+          let loc = s.location || s.place || s.casino || s.site || '';
+          if (!loc || loc.trim() === '') loc = '가져온 데이터';
+
+          let stakes = s.limit || s.blinds || s.stakes || s.blind || s.level || '';
+          if (!stakes || stakes.trim() === '') stakes = 'NL';
+
           return {
             id: Date.now().toString() + Math.random().toString(36).substr(2, 5),
             startTime: start,
             endTime: end,
-            location: s.location || s.place || s.casino || s.site || 'Imported',
-            gameType: s.gameType || s.game_type || s.game || '캐시',
-            stakes: s.stakes || s.blind || s.level || '1/2',
-            currency: s.currency || (s.location?.includes('원') ? 'KRW' : 'TWD'),
-            buyIn, cashOut, duration, date: start.split('T')[0]
+            location: loc,
+            gameType: gType,
+            stakes: stakes,
+            currency: s['currency code'] || s.currency || 'KRW',
+            buyIn, 
+            cashOut, 
+            duration, 
+            date: start.split('T')[0]
           };
         });
-        if (window.confirm(`${normalized.length}개의 기록을 가져올까?`)) {
+
+        if (window.confirm(`총 ${normalized.length}개의 기록을 가져올까? 기존 데이터와 합쳐진다.`)) {
           setSessions(prev => [...prev, ...normalized]);
         }
       } catch (err) {
-        alert('파일을 읽는 중에 에러가 났다.');
+        alert('파일을 읽는 중에 에러가 발생했다. 포맷을 다시 확인해줘.');
+        console.error(err);
       }
     };
     reader.readAsText(file);
@@ -248,13 +307,15 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-200 font-sans p-4 md:p-8 pb-24">
       <div className="max-w-4xl mx-auto">
-        <header className="mb-10">
-          <div className="flex flex-col md:flex-row justify-between items-center mb-10 gap-6 text-center md:text-left">
+        <header className="mb-10 text-center md:text-left">
+          <div className="flex flex-col md:flex-row justify-between items-center mb-10 gap-6">
             <h1 className="text-4xl font-black text-white flex items-center gap-4 tracking-tighter italic">
-              <IconTrophy /> POKER TRACKER PRO
+              <IconTrophy />
+              POKER TRACKER PRO
             </h1>
             <select 
-              value={statsCurrency} onChange={(e) => setStatsCurrency(e.target.value)}
+              value={statsCurrency} 
+              onChange={(e) => setStatsCurrency(e.target.value)}
               className="bg-slate-900 border-2 border-indigo-500/30 text-white rounded-2xl px-6 py-3 focus:outline-none focus:border-indigo-500 cursor-pointer text-sm font-bold shadow-xl"
             >
               <option value="KRW">🇰🇷 KRW 통계</option>
@@ -267,7 +328,8 @@ export default function App() {
             <div className="bg-slate-900/60 backdrop-blur-md p-6 rounded-[32px] border border-slate-800 shadow-2xl transition-all hover:scale-105 border-b-4 border-b-indigo-500/50">
               <p className="text-slate-500 text-[10px] font-black uppercase tracking-[0.2em] mb-2 text-center md:text-left">Profit</p>
               <p className={`text-2xl font-black flex items-center justify-center md:justify-start gap-2 ${stats.totalProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                {getFlagEmoji(statsCurrency)} {formatNumber(stats.totalProfit)}
+                <span className="text-lg">{getFlagEmoji(statsCurrency)}</span>
+                {formatNumber(stats.totalProfit)}
               </p>
             </div>
             <div className="bg-slate-900/60 backdrop-blur-md p-6 rounded-[32px] border border-slate-800 shadow-2xl transition-all hover:scale-105">
@@ -292,8 +354,22 @@ export default function App() {
         </header>
 
         <nav className="flex gap-4 mb-10 bg-slate-900/40 p-2 rounded-2xl w-fit border border-slate-800 shadow-inner mx-auto md:mx-0">
-          <button onClick={() => setActiveTab('list')} className={`px-12 py-3 rounded-xl font-black text-xs uppercase tracking-widest transition-all ${activeTab === 'list' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-300'}`}>HISTORY</button>
-          <button onClick={() => { setActiveTab('add'); setEditingId(null); }} className={`px-12 py-3 rounded-xl font-black text-xs uppercase tracking-widest transition-all ${activeTab === 'add' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-300'}`}>{editingId ? 'EDITING' : 'NEW ENTRY'}</button>
+          <button
+            onClick={() => setActiveTab('list')}
+            className={`px-12 py-3 rounded-xl font-black text-xs uppercase tracking-widest transition-all ${
+              activeTab === 'list' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/40 scale-105' : 'text-slate-500 hover:text-slate-300'
+            }`}
+          >
+            HISTORY
+          </button>
+          <button
+            onClick={() => { setActiveTab('add'); setEditingId(null); }}
+            className={`px-12 py-3 rounded-xl font-black text-xs uppercase tracking-widest transition-all ${
+              activeTab === 'add' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/40 scale-105' : 'text-slate-500 hover:text-slate-300'
+            }`}
+          >
+            {editingId ? 'EDITING' : 'NEW ENTRY'}
+          </button>
         </nav>
 
         <main>
@@ -309,34 +385,39 @@ export default function App() {
                     const profit = session.cashOut - session.buyIn;
                     const isWin = profit >= 0;
                     return (
-                      <div key={session.id} className="bg-slate-900/80 rounded-[32px] p-8 border border-slate-800 shadow-2xl flex flex-col md:flex-row items-start md:items-center justify-between gap-8 group relative overflow-hidden">
+                      <div key={session.id} className="bg-slate-900/80 rounded-[32px] p-8 border border-slate-800 shadow-2xl flex flex-col md:flex-row items-start md:items-center justify-between gap-8 transition-all hover:border-indigo-500/40 group relative overflow-hidden">
                         <div className={`absolute top-0 left-0 w-1.5 h-full ${isWin ? 'bg-emerald-500' : 'bg-rose-500'}`}></div>
                         <div className="flex-1">
                           <div className="flex items-center gap-4 mb-4 flex-wrap">
-                            <span className="bg-slate-800 text-slate-400 px-4 py-1.5 rounded-full text-[9px] font-black tracking-tighter uppercase border border-slate-700">{formatTimeRange(session)}</span>
+                            <span className="bg-slate-800 text-slate-400 px-4 py-1.5 rounded-full text-[9px] font-black tracking-tighter uppercase border border-slate-700">
+                              {formatTimeRange(session)}
+                            </span>
                             <span className="font-black text-2xl text-white group-hover:text-indigo-300 transition-colors">{session.location}</span>
-                            <span className="bg-indigo-900/20 text-indigo-400 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest">{session.gameType}</span>
+                            <span className="bg-indigo-900/20 text-indigo-400 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest">
+                              {session.gameType}
+                            </span>
                           </div>
                           <div className="text-xs text-slate-500 flex flex-wrap items-center gap-6 font-bold">
                             <span className="flex items-center gap-2 bg-slate-950 px-3 py-2 rounded-xl">
-                              <span className="text-lg">{getFlagEmoji(session.currency)}</span> {formatNumber(session.buyIn)} <span className="text-[9px] opacity-30">IN</span>
+                              <span className="text-lg">{getFlagEmoji(session.currency)}</span> {formatNumber(session.buyIn)} <span className="text-[9px] opacity-30 font-black">IN</span>
                             </span>
                             <span className="flex items-center gap-2 bg-slate-950 px-3 py-2 rounded-xl">
-                              <span className="text-lg">{getFlagEmoji(session.currency)}</span> {formatNumber(session.cashOut)} <span className="text-[9px] opacity-30">OUT</span>
+                              <span className="text-lg">{getFlagEmoji(session.currency)}</span> {formatNumber(session.cashOut)} <span className="text-[9px] opacity-30 font-black">OUT</span>
                             </span>
                             <span className="flex items-center gap-2 text-slate-400 border-l border-slate-800 pl-6 italic">
                               <IconClock /> {session.duration}h
                             </span>
                           </div>
                         </div>
+                        
                         <div className="flex items-center gap-8 w-full md:w-auto justify-between md:justify-end border-t border-slate-800 md:border-0 pt-6 md:pt-0">
                           <div className={`text-right flex items-center gap-3 text-3xl font-black italic tracking-tighter ${isWin ? 'text-emerald-400 drop-shadow-[0_0_10px_rgba(52,211,153,0.2)]' : 'text-rose-400'}`}>
                             {isWin ? <IconTrendUp /> : <IconTrendDown />}
                             {isWin ? '+' : ''}{formatNumber(profit)}
                           </div>
                           <div className="flex items-center gap-2">
-                            <button onClick={() => editSession(session)} className="text-slate-500 hover:text-indigo-400 p-3.5 bg-slate-800/40 rounded-2xl active:scale-90"><IconEdit /></button>
-                            <button onClick={() => deleteSession(session.id)} className="text-slate-500 hover:text-rose-500 p-3.5 bg-slate-800/40 rounded-2xl active:scale-90"><IconTrash /></button>
+                            <button onClick={() => editSession(session)} className="text-slate-500 hover:text-indigo-400 transition-all p-3.5 bg-slate-800/40 rounded-2xl hover:bg-slate-800 active:scale-90"><IconEdit /></button>
+                            <button onClick={() => deleteSession(session.id)} className="text-slate-500 hover:text-rose-500 transition-all p-3.5 bg-slate-800/40 rounded-2xl hover:bg-slate-800 active:scale-90"><IconTrash /></button>
                           </div>
                         </div>
                       </div>
@@ -345,21 +426,41 @@ export default function App() {
                 </div>
               )}
               
-              {/* 데이터 관리 영역 (기록이 없을 때도 무조건 보이게 수정됨) */}
+              {/* 데이터 관리 영역 (기록 없어도 무조건 보이게 조건문 밖으로 뺌) */}
               <div className="mt-20 p-10 bg-slate-900/30 rounded-[48px] border-2 border-slate-800 flex flex-col md:flex-row items-center justify-between gap-8 shadow-inner">
-                <div className="text-sm text-slate-600 font-black tracking-widest uppercase italic">Data Management</div>
+                <div className="text-sm text-slate-600 font-black tracking-widest uppercase italic">
+                  Data Management
+                </div>
                 <div className="flex flex-wrap justify-center gap-5">
                   <input type="file" accept=".json,.csv" onChange={handleImport} ref={fileInputRef} className="hidden" />
-                  <button onClick={() => fileInputRef.current.click()} className="flex items-center gap-3 px-8 py-4 bg-slate-800 hover:bg-indigo-600 text-slate-300 hover:text-white rounded-2xl text-xs font-black transition-all shadow-xl active:scale-95 border border-slate-700 uppercase">Import CSV/JSON</button>
-                  <button onClick={handleExport} className="flex items-center gap-3 px-8 py-4 bg-slate-800 hover:bg-emerald-600 text-slate-300 hover:text-white rounded-2xl text-xs font-black transition-all shadow-xl active:scale-95 border border-slate-700 uppercase">Export Backup</button>
+                  <button 
+                    onClick={() => fileInputRef.current.click()}
+                    className="flex items-center gap-3 px-8 py-4 bg-slate-800 hover:bg-indigo-600 text-slate-300 hover:text-white rounded-2xl text-xs font-black transition-all shadow-xl active:scale-95 uppercase border border-slate-700"
+                  >
+                    <IconUpload /> IMPORT CSV / JSON
+                  </button>
+                  <button 
+                    onClick={handleExport}
+                    className="flex items-center gap-3 px-8 py-4 bg-slate-800 hover:bg-emerald-600 text-slate-300 hover:text-white rounded-2xl text-xs font-black transition-all shadow-xl active:scale-95 uppercase border border-slate-700"
+                  >
+                    <IconDownload /> EXPORT BACKUP
+                  </button>
                 </div>
               </div>
             </div>
           ) : (
             <div className="bg-slate-900 rounded-[48px] p-12 border border-slate-800 max-w-3xl mx-auto shadow-2xl relative overflow-hidden">
               <div className="absolute top-0 left-0 w-2.5 h-full bg-indigo-600"></div>
-              <h2 className="text-3xl font-black mb-12 text-white tracking-tighter italic uppercase">{editingId ? 'Update Session' : 'New Session'}</h2>
-              {formError && <div className="bg-rose-950/40 text-rose-400 p-6 rounded-2xl mb-12 text-xs font-black border border-rose-900/50 shadow-lg animate-bounce">⚠️ {formError}</div>}
+              <h2 className="text-3xl font-black mb-12 text-white tracking-tighter italic uppercase">
+                {editingId ? 'UPDATE SESSION' : 'NEW ENTRY'}
+              </h2>
+              
+              {formError && (
+                <div className="bg-rose-950/40 text-rose-400 p-6 rounded-2xl mb-12 text-xs font-black border border-rose-900/50 shadow-lg animate-bounce">
+                  ⚠️ {formError}
+                </div>
+              )}
+
               <form onSubmit={handleSubmit} className="space-y-10">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-10">
                   <div className="space-y-3">
@@ -376,7 +477,10 @@ export default function App() {
                   </div>
                   <div className="space-y-3">
                     <label className="block text-[10px] font-black text-slate-600 uppercase tracking-widest ml-2">Game Type</label>
-                    <select name="gameType" value={formData.gameType} onChange={handleInputChange} className="w-full bg-slate-950 border-2 border-slate-800 rounded-[24px] px-6 py-4 text-white focus:outline-none focus:border-indigo-500 font-bold appearance-none"><option value="캐시">Cash Game</option><option value="토너먼트">Tournament</option></select>
+                    <select name="gameType" value={formData.gameType} onChange={handleInputChange} className="w-full bg-slate-950 border-2 border-slate-800 rounded-[24px] px-6 py-4 text-white focus:outline-none focus:border-indigo-500 font-bold appearance-none">
+                      <option value="캐시">Cash Game</option>
+                      <option value="토너먼트">Tournament</option>
+                    </select>
                   </div>
                   <div className="space-y-3">
                     <label className="block text-[10px] font-black text-slate-600 uppercase tracking-widest ml-2">Stakes</label>
@@ -384,7 +488,11 @@ export default function App() {
                   </div>
                   <div className="space-y-3">
                     <label className="block text-[10px] font-black text-slate-600 uppercase tracking-widest ml-2">Currency</label>
-                    <select name="currency" value={formData.currency} onChange={handleInputChange} className="w-full bg-slate-950 border-2 border-slate-800 rounded-[24px] px-6 py-4 text-white focus:outline-none focus:border-indigo-500 font-bold appearance-none"><option value="KRW">🇰🇷 KRW (원)</option><option value="TWD">🇹🇼 TWD (대만달러)</option><option value="USD">🇺🇸 USD (달러)</option></select>
+                    <select name="currency" value={formData.currency} onChange={handleInputChange} className="w-full bg-slate-950 border-2 border-slate-800 rounded-[24px] px-6 py-4 text-white focus:outline-none focus:border-indigo-500 font-bold appearance-none">
+                      <option value="KRW">🇰🇷 KRW (원)</option>
+                      <option value="TWD">🇹🇼 TWD (대만달러)</option>
+                      <option value="USD">🇺🇸 USD (달러)</option>
+                    </select>
                   </div>
                   <div className="space-y-3">
                     <label className="block text-[10px] font-black text-slate-600 uppercase tracking-widest ml-2">Total Buy-In</label>
@@ -395,9 +503,14 @@ export default function App() {
                     <input type="number" name="cashOut" value={formData.cashOut} onChange={handleInputChange} className="w-full bg-slate-950 border-2 border-indigo-500/50 rounded-[28px] px-8 py-8 text-indigo-400 focus:outline-none focus:border-indigo-500 font-black text-4xl shadow-2xl placeholder-indigo-900" placeholder="0" />
                   </div>
                 </div>
+                
                 <div className="flex gap-6 pt-12">
-                  <button type="submit" className="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white font-black py-7 rounded-[32px] transition-all shadow-2xl shadow-indigo-600/40 active:scale-95 text-2xl tracking-tighter uppercase">{editingId ? 'Update Entry' : 'Save Session'}</button>
-                  {editingId && <button type="button" onClick={() => { setEditingId(null); setActiveTab('list'); }} className="bg-slate-800 hover:bg-slate-700 text-white font-black py-7 px-14 rounded-[32px] transition-all active:scale-95 shadow-xl border border-slate-700 uppercase">Cancel</button>}
+                  <button type="submit" className="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white font-black py-7 rounded-[32px] transition-all shadow-2xl shadow-indigo-600/40 active:scale-95 text-2xl tracking-tighter uppercase">
+                    {editingId ? 'Update Entry' : 'Save Session'}
+                  </button>
+                  {editingId && (
+                    <button type="button" onClick={() => { setEditingId(null); setActiveTab('list'); }} className="bg-slate-800 hover:bg-slate-700 text-white font-black py-7 px-14 rounded-[32px] transition-all active:scale-95 shadow-xl border border-slate-700 uppercase">Cancel</button>
+                  )}
                 </div>
               </form>
             </div>
